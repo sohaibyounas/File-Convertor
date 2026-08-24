@@ -13,9 +13,13 @@ const MAX_FILE_SIZE = 100 * 1024 * 1024; // 100MB
 
 const ACCEPTED_FORMATS = {
   "application/pdf": [".pdf"],
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [".docx"],
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [
+    ".docx",
+  ],
   "application/msword": [".doc"],
-  "application/vnd.openxmlformats-officedocument.presentationml.presentation": [".pptx"],
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": [
+    ".pptx",
+  ],
   "application/vnd.ms-powerpoint": [".ppt"],
   "image/jpeg": [".jpg", ".jpeg"],
   "image/png": [".png"],
@@ -63,7 +67,7 @@ export function DragZone() {
         });
       }
     },
-    [addFiles, files.length]
+    [addFiles, files.length],
   );
 
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
@@ -80,7 +84,7 @@ export function DragZone() {
       className={cn(
         "relative cursor-pointer rounded-2xl border-2 border-dashed border-border p-12 text-center transition-all duration-300",
         isDragActive && "drag-active",
-        !isDragActive && "hover:border-primary/50 hover:bg-accent/5"
+        !isDragActive && "hover:border-primary/50 hover:bg-accent/5",
       )}
       whileHover={{ scale: isDragActive ? 1.05 : 1.02 }}
       whileTap={{ scale: 0.98 }}
@@ -106,14 +110,18 @@ export function DragZone() {
           }}
           transition={{ duration: 0.3 }}
         >
-          <div className={cn(
-            "rounded-full p-6 transition-all duration-300",
-            isDragActive ? "bg-primary/20 glow" : "bg-primary/10"
-          )}>
-            <Upload className={cn(
-              "h-12 w-12 transition-all duration-300",
-              isDragActive ? "text-primary animate-float" : "text-primary/70"
-            )} />
+          <div
+            className={cn(
+              "rounded-full p-6 transition-all duration-300",
+              isDragActive ? "bg-primary/20 glow" : "bg-primary/10",
+            )}
+          >
+            <Upload
+              className={cn(
+                "h-12 w-12 transition-all duration-300",
+                isDragActive ? "text-primary animate-float" : "text-primary/70",
+              )}
+            />
           </div>
 
           {/* Floating icons */}
@@ -165,17 +173,21 @@ export function DragZone() {
 
         {/* Text */}
         <div className="space-y-2">
-          <h3 className="text-2xl font-bold">
+          <h3 className="text-[20px] md:text-2xl font-bold">
             {isDragActive ? "Drop your files here" : "Drag & drop files"}
           </h3>
-          <p className="text-muted-foreground">
+          <p className="text-[11px] md:text-[16px] text-muted-foreground">
             or click to browse your computer
           </p>
           <div className="mt-4 flex flex-wrap justify-center gap-2 text-xs text-muted-foreground">
             <span className="rounded-full bg-primary/10 px-3 py-1">PDF</span>
             <span className="rounded-full bg-blue-500/10 px-3 py-1">DOCX</span>
-            <span className="rounded-full bg-orange-500/10 px-3 py-1">PPTX</span>
-            <span className="rounded-full bg-green-500/10 px-3 py-1">JPG/PNG</span>
+            <span className="rounded-full bg-orange-500/10 px-3 py-1">
+              PPTX
+            </span>
+            <span className="rounded-full bg-green-500/10 px-3 py-1">
+              JPG/PNG
+            </span>
           </div>
         </div>
 
@@ -190,7 +202,8 @@ export function DragZone() {
         <motion.div
           className="pointer-events-none absolute inset-0 rounded-2xl"
           style={{
-            background: "linear-gradient(90deg, transparent, rgba(147, 51, 234, 0.5), transparent)",
+            background:
+              "linear-gradient(90deg, transparent, rgba(147, 51, 234, 0.5), transparent)",
           }}
           initial={{ opacity: 0 }}
           animate={{ opacity: [0, 1, 0] }}

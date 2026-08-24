@@ -55,7 +55,7 @@ export function Hero() {
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.6, delay: 0.1 }}
-          className="text-4xl md:text-6xl font-bold mb-6 bg-linear-to-r from-primary via-purple-500 to-pink-500 bg-clip-text text-transparent"
+          className="text-[20px] md:text-6xl font-bold mb-6 bg-linear-to-r from-primary via-purple-500 to-pink-500 bg-clip-text text-transparent"
         >
           Professional File Conversion
           <br />

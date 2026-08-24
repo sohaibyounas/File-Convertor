@@ -45,10 +45,10 @@ export function FileCard({ file, index }: FileCardProps) {
             file.status === "completed"
               ? "bg-linear-to-br from-green-500/5 to-green-600/5"
               : file.status === "error"
-              ? "bg-linear-to-br from-red-500/5 to-red-600/5"
-              : file.status === "processing"
-              ? "bg-linear-to-br from-blue-500/5 to-purple-600/5 shimmer"
-              : "bg-linear-to-br from-primary/5 to-primary/10"
+                ? "bg-linear-to-br from-red-500/5 to-red-600/5"
+                : file.status === "processing"
+                  ? "bg-linear-to-br from-blue-500/5 to-purple-600/5 shimmer"
+                  : "bg-linear-to-br from-primary/5 to-primary/10"
           }`}
         />
 

@@ -61,14 +61,16 @@ export function ConversionSelector({
                 }}
                 className={`relative p-4 rounded-lg border-2 transition-all duration-200 ${
                   isSelected
-                    ? "border-primary bg-primary/10 shadow-lg"
+                    ? "border-transparent bg-primary/10 shadow-lg"
                     : "border-border hover:border-primary/50 hover:bg-accent/50"
                 }`}
                 whileHover={{ scale: 1.05 }}
                 whileTap={{ scale: 0.95 }}
               >
                 <div className="flex flex-col items-center gap-2">
-                  <Icon className={`h-6 w-6 ${isSelected ? "text-primary" : format.color}`} />
+                  <Icon
+                    className={`h-6 w-6 ${isSelected ? "text-primary" : format.color}`}
+                  />
                   <span className="text-sm font-medium">{format.label}</span>
                 </div>
                 {isSelected && (
@@ -88,7 +90,10 @@ export function ConversionSelector({
       {/* OCR Options */}
       <motion.div
         initial={{ opacity: 0, height: 0 }}
-        animate={{ opacity: isOCRFormat ? 1 : 0, height: isOCRFormat ? "auto" : 0 }}
+        animate={{
+          opacity: isOCRFormat ? 1 : 0,
+          height: isOCRFormat ? "auto" : 0,
+        }}
         className="space-y-3 overflow-hidden"
       >
         <Label className="text-base font-semibold">OCR Language:</Label>
@@ -111,5 +116,3 @@ export function ConversionSelector({
     </div>
   );
 }
-
-
