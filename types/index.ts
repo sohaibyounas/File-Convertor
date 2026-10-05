@@ -7,9 +7,26 @@ export type ConversionType =
   | "docx-to-pptx"
   | "pdf-to-pptx"
   | "pptx-to-pdf"
+  | "pdf-to-image"
   | "image-to-pdf"
   | "image-to-docx"
   | "image-to-txt";
+
+export type ILovePdfToolId =
+  | "word-to-pdf"
+  | "pdf-to-word"
+  | "merge-pdf"
+  | "split-pdf"
+  | "compress-pdf"
+  | "rotate-pdf"
+  | "watermark-pdf"
+  | "page-numbers-pdf"
+  | "protect-pdf"
+  | "pdf-to-jpg"
+  | "jpg-to-pdf"
+  | "pptx-to-pdf"
+  | "pdf-to-pptx"
+  | "ocr-pdf";
 
 export interface UploadedFile {
   id: string;

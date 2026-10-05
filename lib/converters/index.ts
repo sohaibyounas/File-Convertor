@@ -1,6 +1,22 @@
 import { PDFDocument, rgb, StandardFonts } from "pdf-lib";
 import type { ConversionResult } from "@/types";
 
+export { convertDocxToPdf } from "./docx-to-pdf";
+export { convertPdfToDocx } from "./pdf-to-docx";
+export { convertPptxToPdf } from "./pptx-to-pdf";
+export { convertPdfToPptx } from "./pdf-to-pptx";
+export {
+  mergePdfs,
+  splitPdf,
+  rotatePdf,
+  watermarkPdf,
+  addPageNumbersPdf,
+  compressPdf,
+  convertPdfToImages,
+  convertImagesToPdf,
+  removePagesPdf,
+} from "./pdf-tools";
+
 // Helper to initialize PDF Worker
 async function initPdfWorker() {
   const pdfjs = await import("pdfjs-dist");
@@ -130,170 +146,7 @@ function drawTextOnPdf(
   }
 }
 
-// ─── DOCX → PDF ──────────────────────────────────────────────────────────────
-export async function convertDocxToPdf(file: File): Promise<ConversionResult> {
-  const mammoth = await import("mammoth");
-  const arrayBuffer = await file.arrayBuffer();
-
-  // Use convertToHtml so we can detect paragraphs and headings
-  const htmlResult = await mammoth.convertToHtml({ arrayBuffer });
-  const html = htmlResult.value;
-
-  // Parse HTML to extract structured text
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(html, "text/html");
-  const elements = doc.body.children;
-
-  const pdfDoc = await PDFDocument.create();
-  const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
-  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-  const margin = 50;
-
-  let page = pdfDoc.addPage();
-  const { width, height } = page.getSize();
-  let y = height - margin;
-
-  for (let i = 0; i < elements.length; i++) {
-    const el = elements[i];
-    const tag = el.tagName.toLowerCase();
-    const text = el.textContent?.trim() || "";
-    if (!text) continue;
-
-    // Determine font size and style based on tag
-    let fontSize = 12;
-    let font = fontRegular;
-    let extraSpacing = 0;
-
-    if (tag === "h1") {
-      fontSize = 20;
-      font = fontBold;
-      extraSpacing = 8;
-    } else if (tag === "h2") {
-      fontSize = 16;
-      font = fontBold;
-      extraSpacing = 6;
-    } else if (tag === "h3") {
-      fontSize = 14;
-      font = fontBold;
-      extraSpacing = 4;
-    }
-
-    const lineHeight = fontSize * 1.4;
-
-    // Add extra spacing before headings
-    if (extraSpacing > 0) {
-      y -= extraSpacing;
-    }
-
-    // Word-wrap and draw
-    const words = text.split(" ");
-    let currentLine = "";
-
-    for (const word of words) {
-      const testLine = currentLine + word + " ";
-      const textWidth = font.widthOfTextAtSize(testLine, fontSize);
-
-      if (textWidth > width - 2 * margin && currentLine !== "") {
-        if (y < margin + lineHeight) {
-          page = pdfDoc.addPage();
-          y = height - margin;
-        }
-        page.drawText(currentLine.trim(), {
-          x: margin,
-          y,
-          size: fontSize,
-          font,
-          color: rgb(0, 0, 0),
-        });
-        y -= lineHeight;
-        currentLine = word + " ";
-      } else {
-        currentLine = testLine;
-      }
-    }
-
-    if (currentLine.trim()) {
-      if (y < margin + lineHeight) {
-        page = pdfDoc.addPage();
-        y = height - margin;
-      }
-      page.drawText(currentLine.trim(), {
-        x: margin,
-        y,
-        size: fontSize,
-        font,
-        color: rgb(0, 0, 0),
-      });
-      y -= lineHeight;
-    }
-
-    // Add paragraph spacing
-    y -= fontSize * 0.4;
-  }
-
-  const pdfBytes = await pdfDoc.save();
-  const blob = new Blob([pdfBytes as any], { type: "application/pdf" });
-
-  return {
-    blob,
-    filename: file.name.replace(/\.[^/.]+$/, ".pdf"),
-    outputType: "pdf",
-    processedAt: Date.now(),
-  };
-}
-
-// ─── PDF → DOCX ──────────────────────────────────────────────────────────────
-export async function convertPdfToDocx(file: File): Promise<ConversionResult> {
-  const { Document, Paragraph, TextRun, Packer, PageBreak } = await import("docx");
-  const { getDocument } = await initPdfWorker();
-
-  const arrayBuffer = await file.arrayBuffer();
-  const loadingTask = getDocument({ data: arrayBuffer });
-  const pdf = await loadingTask.promise;
-
-  const paragraphs: any[] = [];
-
-  for (let i = 1; i <= pdf.numPages; i++) {
-    const page = await pdf.getPage(i);
-    const lines = await extractLinesFromPdfPage(page);
-
-    for (const line of lines) {
-      paragraphs.push(
-        new Paragraph({
-          children: [new TextRun({ text: line, size: 24 })],
-          spacing: { after: 120 },
-        })
-      );
-    }
-
-    // Page break between pages
-    if (i < pdf.numPages) {
-      paragraphs.push(
-        new Paragraph({
-          children: [new PageBreak()],
-        })
-      );
-    }
-  }
-
-  const doc = new Document({
-    sections: [
-      {
-        properties: {},
-        children: paragraphs,
-      },
-    ],
-  });
-
-  const blob = await Packer.toBlob(doc);
-
-  return {
-    blob,
-    filename: file.name.replace(/\.[^/.]+$/, ".docx"),
-    outputType: "docx",
-    processedAt: Date.now(),
-  };
-}
+// ─── PPTX → DOCX ────────────────────────────────────────────────────────────
 
 // ─── PPTX → DOCX ────────────────────────────────────────────────────────────
 export async function convertPptxToDocx(file: File): Promise<ConversionResult> {
@@ -501,61 +354,7 @@ export async function convertPdfToTxt(file: File): Promise<ConversionResult> {
   };
 }
 
-// ─── PDF → PPTX ─────────────────────────────────────────────────────────────
-export async function convertPdfToPptx(file: File): Promise<ConversionResult> {
-  const { getDocument } = await initPdfWorker();
-  const PptxGenJS = (await import("pptxgenjs")).default;
-
-  const arrayBuffer = await file.arrayBuffer();
-  const loadingTask = getDocument({ data: arrayBuffer });
-  const pdf = await loadingTask.promise;
-
-  const pptx = new PptxGenJS();
-
-  for (let i = 1; i <= pdf.numPages; i++) {
-    const page = await pdf.getPage(i);
-    const lines = await extractLinesFromPdfPage(page);
-
-    const slide = pptx.addSlide();
-
-    // Add page number title
-    slide.addText(`Page ${i}`, {
-      x: 0.5,
-      y: 0.3,
-      w: "90%",
-      h: 0.5,
-      fontSize: 18,
-      bold: true,
-      color: "333333",
-      fontFace: "Arial",
-    });
-
-    // Add content preserving line breaks
-    if (lines.length > 0) {
-      const formattedText = lines.map((line) => ({
-        text: line + "\n",
-        options: { fontSize: 12, color: "555555", fontFace: "Arial" as const },
-      }));
-
-      slide.addText(formattedText, {
-        x: 0.5,
-        y: 1.0,
-        w: "90%",
-        h: 4.5,
-        valign: "top",
-      });
-    }
-  }
-
-  const blob = (await pptx.write({ outputType: "blob" })) as Blob;
-
-  return {
-    blob,
-    filename: file.name.replace(/\.[^/.]+$/, ".pptx"),
-    outputType: "pptx",
-    processedAt: Date.now(),
-  };
-}
+// ─── DOCX → TXT ─────────────────────────────────────────────────────────────
 
 // ─── DOCX → TXT ─────────────────────────────────────────────────────────────
 export async function convertDocxToTxt(file: File): Promise<ConversionResult> {
