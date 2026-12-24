@@ -1,5 +1,7 @@
-import { PDFDocument, rgb, StandardFonts } from "pdf-lib";
 import type { ConversionResult } from "@/types";
+import { elementsToPdf, withFrame } from "./dom-to-pdf";
+import { readSlideTexts } from "./pptx-reader";
+import { convertImagesToPdf, normalizeImage } from "./pdf-tools";
 
 export { convertDocxToPdf } from "./docx-to-pdf";
 export { convertPdfToDocx } from "./pdf-to-docx";
@@ -12,517 +14,247 @@ export {
   watermarkPdf,
   addPageNumbersPdf,
   compressPdf,
+  protectPdf,
   convertPdfToImages,
   convertImagesToPdf,
   removePagesPdf,
 } from "./pdf-tools";
 
-// Helper to initialize PDF Worker
-async function initPdfWorker() {
-  const pdfjs = await import("pdfjs-dist");
-  if (!pdfjs.GlobalWorkerOptions.workerSrc) {
-    pdfjs.GlobalWorkerOptions.workerSrc = `//unpkg.com/pdfjs-dist@${pdfjs.version}/build/pdf.worker.min.mjs`;
-  }
-  return pdfjs;
+const MIME = { txt: "text/plain;charset=utf-8" } as const;
+
+function result(file: File, blob: Blob, outputType: ConversionResult["outputType"]): ConversionResult {
+  return {
+    blob,
+    filename: file.name.replace(/\.[^/.]+$/, `.${outputType}`),
+    outputType,
+    processedAt: Date.now(),
+  };
 }
 
-// Helper: extract lines from PDF page preserving line breaks using Y-coordinates
-async function extractLinesFromPdfPage(page: any): Promise<string[]> {
-  const textContent = await page.getTextContent();
-  const tolerance = 5;
-  const linesMap = new Map<number, any[]>();
-
-  for (const item of textContent.items as any[]) {
-    if (!item.str) continue;
-    const y = item.transform[5];
-    const matchedY = Array.from(linesMap.keys()).find(
-      (key) => Math.abs(key - y) < tolerance
-    );
-
-    if (matchedY === undefined) {
-      linesMap.set(y, [item]);
-    } else {
-      linesMap.get(matchedY)!.push(item);
+/** Reads text that may be UTF-8, UTF-16 or an older Windows encoding. */
+async function readText(file: File): Promise<string> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let text: string;
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) text = new TextDecoder("utf-16le").decode(bytes);
+  else if (bytes[0] === 0xfe && bytes[1] === 0xff) text = new TextDecoder("utf-16be").decode(bytes);
+  else {
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      text = new TextDecoder("windows-1252").decode(bytes);
     }
   }
-
-  // Sort top-to-bottom (higher Y = higher on page)
-  const sortedY = Array.from(linesMap.keys()).sort((a, b) => b - a);
-  const lines: string[] = [];
-
-  for (const y of sortedY) {
-    const lineItems = linesMap
-      .get(y)!
-      .sort((a: any, b: any) => a.transform[4] - b.transform[4]);
-
-    let lineText = "";
-    let lastX: number | null = null;
-    let lastWidth: number | null = null;
-
-    for (const item of lineItems) {
-      if (lastX !== null && lastWidth !== null) {
-        const expectedNextX = lastX + lastWidth;
-        const gap = item.transform[4] - expectedNextX;
-        if (gap > 5 && !lineText.endsWith(" ")) {
-          lineText += " ";
-        }
-      }
-      lineText += item.str;
-      lastX = item.transform[4];
-      lastWidth = item.width || item.str.length * 5;
-    }
-
-    const cleanText = lineText.trim();
-    if (cleanText) {
-      lines.push(cleanText);
-    }
-  }
-
-  return lines;
+  return text.replace(/\r\n?/g, "\n");
 }
 
-// Helper: draw wrapped text lines onto a PDF page
-function drawTextOnPdf(
-  text: string,
-  pdfDoc: any,
-  font: any,
-  fontSize: number,
-  margin: number,
-  lineHeight: number
-) {
-  let page = pdfDoc.addPage();
-  const { width, height } = page.getSize();
-  let y = height - margin;
+const RTL = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/;
+/** Right-to-left when the first letter is Arabic, Urdu, Hebrew... */
+const isRtl = (text: string) => RTL.test(text.match(/\p{L}/u)?.[0] ?? "");
 
-  const lines = text.split("\n");
-  for (const line of lines) {
-    // Empty line = paragraph break
-    if (!line.trim()) {
-      y -= lineHeight;
-      if (y < margin + lineHeight) {
-        page = pdfDoc.addPage();
-        y = height - margin;
-      }
-      continue;
-    }
+// ─── Slides ─────────────────────────────────────────────────────────────────
+interface SlideBlock {
+  text: string;
+  bullet?: boolean;
+}
+interface SlideContent {
+  title: string;
+  blocks: SlideBlock[];
+  images: string[];
+}
 
-    const words = line.split(" ");
-    let currentLine = "";
+const LINES_PER_SLIDE = 12;
+const CHARS_PER_LINE = 85;
 
-    for (const word of words) {
-      const testLine = currentLine + word + " ";
-      const textWidth = font.widthOfTextAtSize(testLine, fontSize);
+/** Builds a deck, continuing on another slide when the text would not fit. */
+async function buildDeck(slides: SlideContent[]): Promise<Blob> {
+  const PptxGenJS = (await import("pptxgenjs")).default;
+  const pptx = new PptxGenJS();
+  pptx.layout = "LAYOUT_16x9"; // 10 x 5.625 inches
 
-      if (textWidth > width - 2 * margin && currentLine !== "") {
-        page.drawText(currentLine.trim(), {
-          x: margin,
-          y,
-          size: fontSize,
-          font,
-          color: rgb(0, 0, 0),
-        });
-        y -= lineHeight;
-        currentLine = word + " ";
-
-        if (y < margin + lineHeight) {
-          page = pdfDoc.addPage();
-          y = height - margin;
-        }
-      } else {
-        currentLine = testLine;
-      }
-    }
-
-    if (currentLine.trim()) {
-      page.drawText(currentLine.trim(), {
-        x: margin,
-        y,
-        size: fontSize,
-        font,
-        color: rgb(0, 0, 0),
+  const add = (title: string, blocks: SlideBlock[]) => {
+    const slide = pptx.addSlide();
+    if (title) {
+      slide.addText(title, {
+        x: 0.5, y: 0.3, w: 9, h: 0.8, fontSize: title.length > 60 ? 20 : 28, bold: true, color: "1F2937",
+        fontFace: "Arial", valign: "middle", rtlMode: isRtl(title), align: isRtl(title) ? "right" : "left",
       });
-      y -= lineHeight;
+    }
+    if (blocks.length) {
+      slide.addText(
+        blocks.map((block) => ({
+          text: block.text,
+          options: { bullet: block.bullet, breakLine: true, rtlMode: isRtl(block.text), align: isRtl(block.text) ? "right" as const : "left" as const },
+        })),
+        { x: 0.5, y: title ? 1.25 : 0.4, w: 9, h: title ? 4.1 : 4.9, fontSize: 16, color: "374151", fontFace: "Arial", valign: "top", fit: "shrink", paraSpaceAfter: 6 }
+      );
+    }
+    return slide;
+  };
+
+  for (const { title, blocks, images } of slides) {
+    const pages: SlideBlock[][] = [[]];
+    let used = 0;
+    for (const block of blocks.flatMap(splitLong)) {
+      const lines = Math.ceil(block.text.length / CHARS_PER_LINE);
+      if (used + lines > LINES_PER_SLIDE && used > 0) {
+        pages.push([]);
+        used = 0;
+      }
+      pages[pages.length - 1].push(block);
+      used += lines;
+    }
+    pages.forEach((page, i) => {
+      if (page.length || title) add(i ? `${title}${title ? " (continued)" : ""}` : title, page);
+    });
+    for (const data of images) {
+      const size = await imageSize(data);
+      const scale = Math.min(9 / size.width, 4.6 / size.height);
+      const [w, h] = [size.width * scale, size.height * scale];
+      pptx.addSlide().addImage({ data, x: (10 - w) / 2, y: (5.625 - h) / 2, w, h });
     }
   }
+  return (await pptx.write({ outputType: "blob" })) as Blob;
 }
 
-// ─── PPTX → DOCX ────────────────────────────────────────────────────────────
+/** Breaks a very long paragraph at sentence ends so it can span slides. */
+function splitLong(block: SlideBlock): SlideBlock[] {
+  const max = LINES_PER_SLIDE * CHARS_PER_LINE;
+  if (block.text.length <= max) return [block];
+  const parts: SlideBlock[] = [];
+  let rest = block.text;
+  while (rest.length > max) {
+    const slice = rest.slice(0, max);
+    const cut = Math.max(slice.lastIndexOf(". ") + 1, slice.lastIndexOf("۔") + 1) || slice.lastIndexOf(" ");
+    const at = cut > max / 3 ? cut : max;
+    parts.push({ ...block, text: rest.slice(0, at).trim() });
+    rest = rest.slice(at).trim();
+  }
+  if (rest) parts.push({ ...block, text: rest });
+  return parts;
+}
+
+async function imageSize(src: string) {
+  const img = new Image();
+  img.src = src;
+  await img.decode();
+  return { width: img.naturalWidth, height: img.naturalHeight };
+}
 
 // ─── PPTX → DOCX ────────────────────────────────────────────────────────────
 export async function convertPptxToDocx(file: File): Promise<ConversionResult> {
   const { Document, Paragraph, TextRun, Packer, HeadingLevel } = await import("docx");
-  const JSZip = (await import("jszip")).default;
+  const slides = await readSlideTexts(file);
+  if (!slides.some((s) => s.length)) throw new Error("No text was found in this presentation");
 
-  const zip = await JSZip.loadAsync(file);
-  const slideFiles = Object.keys(zip.files)
-    .filter(
-      (name) =>
-        name.startsWith("ppt/slides/slide") && name.endsWith(".xml")
-    )
-    .sort((a, b) => {
-      const numA = parseInt(a.match(/slide(\d+)/)?.[1] || "0");
-      const numB = parseInt(b.match(/slide(\d+)/)?.[1] || "0");
-      return numA - numB;
-    });
-
-  const paragraphs: any[] = [];
-
-  for (let i = 0; i < slideFiles.length; i++) {
-    const slideContent = await zip.files[slideFiles[i]].async("string");
-
-    // Extract text preserving paragraph structure
-    const paragraphMatches = slideContent.match(/<a:p>[\s\S]*?<\/a:p>/g) || [];
-    const slideTexts: string[] = [];
-
-    for (const pMatch of paragraphMatches) {
-      const textMatches = pMatch.match(/<a:t>([^<]*)<\/a:t>/g) || [];
-      const paraText = textMatches
-        .map((m) => m.replace(/<\/?a:t>/g, ""))
-        .join("");
-      if (paraText.trim()) {
-        slideTexts.push(paraText.trim());
-      }
-    }
-
-    if (slideTexts.length > 0) {
-      // Slide heading
-      paragraphs.push(
-        new Paragraph({
-          text: `Slide ${i + 1}`,
-          heading: HeadingLevel.HEADING_1,
-          spacing: { before: 240, after: 120 },
-        })
-      );
-
-      // Each text block as its own paragraph
-      for (const text of slideTexts) {
-        paragraphs.push(
-          new Paragraph({
-            children: [new TextRun(text)],
-            spacing: { after: 120 },
-          })
-        );
-      }
-
-      // Add spacing between slides
-      paragraphs.push(new Paragraph({ children: [] }));
-    }
-  }
-
-  const doc = new Document({
-    sections: [{ properties: {}, children: paragraphs }],
-  });
-
-  const blob = await Packer.toBlob(doc);
-
-  return {
-    blob,
-    filename: file.name.replace(/\.[^/.]+$/, ".docx"),
-    outputType: "docx",
-    processedAt: Date.now(),
-  };
+  const children = slides.flatMap((texts, i) => [
+    new Paragraph({ text: `Slide ${i + 1}`, heading: HeadingLevel.HEADING_1, spacing: { before: 240, after: 120 } }),
+    ...texts.map((text) => new Paragraph({
+      children: text.split("\n").map((line, n) => new TextRun({ text: line, break: n ? 1 : 0, rightToLeft: isRtl(text) || undefined })),
+      bidirectional: isRtl(text) || undefined,
+      spacing: { after: 120 },
+    })),
+  ]);
+  return result(file, await Packer.toBlob(new Document({ sections: [{ children }] })), "docx");
 }
 
 // ─── DOCX → PPTX ────────────────────────────────────────────────────────────
+/** Every heading starts a slide; paragraphs, bullets, table rows and pictures follow it. */
 export async function convertDocxToPptx(file: File): Promise<ConversionResult> {
-  const PptxGenJS = (await import("pptxgenjs")).default;
   const mammoth = await import("mammoth");
+  const { value } = await mammoth.convertToHtml({ arrayBuffer: await file.arrayBuffer() });
+  const body = new DOMParser().parseFromString(value, "text/html").body;
 
-  const arrayBuffer = await file.arrayBuffer();
-  const result = await mammoth.extractRawText({ arrayBuffer });
-  const text = result.value;
-
-  const pptx = new PptxGenJS();
-
-  // Split text into slides by double newline (paragraphs)
-  const sections = text.split("\n\n").filter((s) => s.trim());
-
-  if (sections.length === 0 && text.trim()) {
-    sections.push(text);
-  }
-
-  sections.forEach((section, index) => {
-    const slide = pptx.addSlide();
-
-    // Add title
-    slide.addText(`Slide ${index + 1}`, {
-      x: 0.5,
-      y: 0.3,
-      w: "90%",
-      h: 0.6,
-      fontSize: 22,
-      bold: true,
-      color: "333333",
-      fontFace: "Arial",
-    });
-
-    // Add content with line breaks preserved
-    const lines = section.split("\n").filter((l) => l.trim());
-    const formattedText = lines.map((line) => ({
-      text: line + "\n",
-      options: { fontSize: 13, color: "555555", fontFace: "Arial" as const },
-    }));
-
-    slide.addText(formattedText, {
-      x: 0.5,
-      y: 1.2,
-      w: "90%",
-      h: 4.2,
-      valign: "top",
-    });
-  });
-
-  const blob = (await pptx.write({ outputType: "blob" })) as Blob;
-
-  return {
-    blob,
-    filename: file.name.replace(/\.[^/.]+$/, ".pptx"),
-    outputType: "pptx",
-    processedAt: Date.now(),
+  const slides: SlideContent[] = [];
+  const current = () => slides[slides.length - 1] ?? (slides.push({ title: "", blocks: [], images: [] }), slides[0]);
+  const push = (text: string | null, bullet = false) => {
+    const clean = text?.replace(/\s+/g, " ").trim();
+    if (clean) current().blocks.push({ text: clean, bullet });
   };
-}
-
-// ─── Image → PDF ─────────────────────────────────────────────────────────────
-export async function convertImageToPdf(file: File): Promise<ConversionResult> {
-  const pdfDoc = await PDFDocument.create();
-
-  const imageBytes = await file.arrayBuffer();
-  let image;
-
-  if (file.type === "image/png") {
-    image = await pdfDoc.embedPng(imageBytes);
-  } else {
-    image = await pdfDoc.embedJpg(imageBytes);
-  }
-
-  const page = pdfDoc.addPage();
-  const { width, height } = page.getSize();
-
-  // Scale image to fit page with margins
-  const imgWidth = image.width;
-  const imgHeight = image.height;
-  const scale = Math.min(width / imgWidth, height / imgHeight) * 0.9;
-
-  const scaledWidth = imgWidth * scale;
-  const scaledHeight = imgHeight * scale;
-
-  page.drawImage(image, {
-    x: (width - scaledWidth) / 2,
-    y: (height - scaledHeight) / 2,
-    width: scaledWidth,
-    height: scaledHeight,
-  });
-
-  const pdfBytes = await pdfDoc.save();
-  const blob = new Blob([pdfBytes as any], { type: "application/pdf" });
-
-  return {
-    blob,
-    filename: file.name.replace(/\.[^/.]+$/, ".pdf"),
-    outputType: "pdf",
-    processedAt: Date.now(),
-  };
-}
-
-// ─── PDF → TXT ───────────────────────────────────────────────────────────────
-export async function convertPdfToTxt(file: File): Promise<ConversionResult> {
-  const { getDocument } = await initPdfWorker();
-
-  const arrayBuffer = await file.arrayBuffer();
-  const loadingTask = getDocument({ data: arrayBuffer });
-  const pdf = await loadingTask.promise;
-
-  let text = "";
-
-  for (let i = 1; i <= pdf.numPages; i++) {
-    const page = await pdf.getPage(i);
-    const lines = await extractLinesFromPdfPage(page);
-
-    if (pdf.numPages > 1) {
-      text += `--- Page ${i} ---\n\n`;
+  const visitList = (list: Element) => {
+    for (const li of Array.from(list.children)) {
+      const own = Array.from(li.childNodes).filter((n) => !/^(UL|OL)$/.test(n.nodeName)).map((n) => n.textContent).join("");
+      push(own, true);
+      Array.from(li.children).filter((c) => /^(UL|OL)$/.test(c.tagName)).forEach(visitList);
     }
-    text += lines.join("\n") + "\n\n";
-  }
-
-  const blob = new Blob([text.trim()], { type: "text/plain" });
-
-  return {
-    blob,
-    filename: file.name.replace(/\.[^/.]+$/, ".txt"),
-    outputType: "txt",
-    processedAt: Date.now(),
   };
+  for (const el of Array.from(body.children)) {
+    if (/^H[1-6]$/.test(el.tagName)) slides.push({ title: el.textContent!.trim(), blocks: [], images: [] });
+    else if (/^(UL|OL)$/.test(el.tagName)) visitList(el);
+    else if (el.tagName === "TABLE") {
+      el.querySelectorAll("tr").forEach((tr) => push(Array.from(tr.children, (td) => td.textContent!.trim()).join("  |  ")));
+    } else push(el.textContent);
+    el.querySelectorAll("img").forEach((img) => {
+      if (/^data:image\/(png|jpe?g|gif|bmp|webp)/.test(img.src)) current().images.push(img.src);
+    });
+  }
+  if (!slides.length) throw new Error("This Word document is empty");
+  return result(file, await buildDeck(slides), "pptx");
 }
 
-// ─── DOCX → TXT ─────────────────────────────────────────────────────────────
+// ─── Image → PDF / PPTX ─────────────────────────────────────────────────────
+export const convertImageToPdf = (file: File): Promise<ConversionResult> => convertImagesToPdf([file]);
 
-// ─── DOCX → TXT ─────────────────────────────────────────────────────────────
+export async function convertImageToPptx(file: File): Promise<ConversionResult> {
+  const { blob } = await normalizeImage(file);
+  const data = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+  return result(file, await buildDeck([{ title: "", blocks: [], images: [data] }]), "pptx");
+}
+
+// ─── To plain text ──────────────────────────────────────────────────────────
 export async function convertDocxToTxt(file: File): Promise<ConversionResult> {
   const mammoth = await import("mammoth");
-  const arrayBuffer = await file.arrayBuffer();
-  const result = await mammoth.extractRawText({ arrayBuffer });
-
-  const blob = new Blob([result.value], { type: "text/plain" });
-
-  return {
-    blob,
-    filename: file.name.replace(/\.[^/.]+$/, ".txt"),
-    outputType: "txt",
-    processedAt: Date.now(),
-  };
+  const { value } = await mammoth.extractRawText({ arrayBuffer: await file.arrayBuffer() });
+  return result(file, new Blob([value.replace(/\n{3,}/g, "\n\n").trim()], { type: MIME.txt }), "txt");
 }
 
-// ─── PPTX → TXT ─────────────────────────────────────────────────────────────
 export async function convertPptxToTxt(file: File): Promise<ConversionResult> {
-  const JSZip = (await import("jszip")).default;
-  const zip = await JSZip.loadAsync(file);
-  const slideFiles = Object.keys(zip.files)
-    .filter(
-      (name) =>
-        name.startsWith("ppt/slides/slide") && name.endsWith(".xml")
-    )
-    .sort((a, b) => {
-      const numA = parseInt(a.match(/slide(\d+)/)?.[1] || "0");
-      const numB = parseInt(b.match(/slide(\d+)/)?.[1] || "0");
-      return numA - numB;
-    });
-
-  let fullText = "";
-
-  for (let i = 0; i < slideFiles.length; i++) {
-    const slideContent = await zip.files[slideFiles[i]].async("string");
-
-    // Extract text preserving paragraph breaks
-    const paragraphMatches = slideContent.match(/<a:p>[\s\S]*?<\/a:p>/g) || [];
-    const slideLines: string[] = [];
-
-    for (const pMatch of paragraphMatches) {
-      const textMatches = pMatch.match(/<a:t>([^<]*)<\/a:t>/g) || [];
-      const paraText = textMatches
-        .map((m) => m.replace(/<\/?a:t>/g, ""))
-        .join("");
-      if (paraText.trim()) {
-        slideLines.push(paraText.trim());
-      }
-    }
-
-    if (slideLines.length > 0) {
-      fullText += `Slide ${i + 1}:\n${slideLines.join("\n")}\n\n`;
-    }
-  }
-
-  const blob = new Blob([fullText.trim()], { type: "text/plain" });
-
-  return {
-    blob,
-    filename: file.name.replace(/\.[^/.]+$/, ".txt"),
-    outputType: "txt",
-    processedAt: Date.now(),
-  };
+  const slides = await readSlideTexts(file);
+  const text = slides.map((lines, i) => `Slide ${i + 1}:\n${lines.join("\n")}`).join("\n\n");
+  return result(file, new Blob([text], { type: MIME.txt }), "txt");
 }
 
-// ─── TXT → PDF ───────────────────────────────────────────────────────────────
+// ─── From plain text ────────────────────────────────────────────────────────
 export async function convertTxtToPdf(file: File): Promise<ConversionResult> {
-  const text = await file.text();
-  const pdfDoc = await PDFDocument.create();
-  const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
-  const fontSize = 12;
-  const margin = 50;
-  const lineHeight = fontSize * 1.4;
-
-  drawTextOnPdf(text, pdfDoc, font, fontSize, margin, lineHeight);
-
-  const pdfBytes = await pdfDoc.save();
-  const blob = new Blob([pdfBytes as any], { type: "application/pdf" });
-
-  return {
-    blob,
-    filename: file.name.replace(/\.[^/.]+$/, ".pdf"),
-    outputType: "pdf",
-    processedAt: Date.now(),
-  };
+  const text = await readText(file);
+  // A4 at 96 dpi. The browser lays out the text, so every language works.
+  const [width, height, margin] = [794, 1123, 64];
+  const blob = await withFrame(width, async (doc) => {
+    const body = doc.createElement("div");
+    body.style.cssText = `width:${width}px;box-sizing:border-box;padding:${margin}px;font:15px/1.5 "Segoe UI",Arial,"Noto Sans",sans-serif;color:#111;tab-size:4`;
+    for (const line of text.split("\n")) {
+      const p = doc.createElement("p");
+      p.dir = "auto";
+      p.style.cssText = "margin:0;white-space:pre-wrap;overflow-wrap:break-word;min-height:1.5em";
+      p.textContent = line;
+      body.append(p);
+    }
+    doc.body.append(body);
+    return elementsToPdf([{ element: body, height, marginTop: margin, marginBottom: margin }]);
+  });
+  return result(file, blob, "pdf");
 }
 
-// ─── TXT → DOCX ─────────────────────────────────────────────────────────────
 export async function convertTxtToDocx(file: File): Promise<ConversionResult> {
   const { Document, Paragraph, TextRun, Packer } = await import("docx");
-  const text = await file.text();
-
-  const paragraphs = text.split("\n").map(
-    (line) =>
-      new Paragraph({
-        children: [new TextRun({ text: line, size: 24 })],
-        spacing: { after: 120 },
-      })
-  );
-
-  const doc = new Document({
-    sections: [
-      {
-        properties: {},
-        children: paragraphs,
-      },
-    ],
+  const children = (await readText(file)).split("\n").map((line) => {
+    const rtl = isRtl(line) || undefined;
+    return new Paragraph({ children: [new TextRun({ text: line, size: 24, rightToLeft: rtl })], bidirectional: rtl, spacing: { after: 60 } });
   });
-
-  const blob = await Packer.toBlob(doc);
-
-  return {
-    blob,
-    filename: file.name.replace(/\.[^/.]+$/, ".docx"),
-    outputType: "docx",
-    processedAt: Date.now(),
-  };
+  return result(file, await Packer.toBlob(new Document({ sections: [{ children }] })), "docx");
 }
 
-// ─── TXT → PPTX ─────────────────────────────────────────────────────────────
+/** Blank lines separate slides; a short first line becomes the title. */
 export async function convertTxtToPptx(file: File): Promise<ConversionResult> {
-  const PptxGenJS = (await import("pptxgenjs")).default;
-  const text = await file.text();
-  const pptx = new PptxGenJS();
-
-  // Split by double newline to create new slides
-  const sections = text.split("\n\n").filter((s) => s.trim());
-
-  if (sections.length === 0 && text.trim()) {
-    sections.push(text);
-  }
-
-  sections.forEach((section, index) => {
-    const slide = pptx.addSlide();
-    slide.addText(`Slide ${index + 1}`, {
-      x: 0.5,
-      y: 0.3,
-      w: "90%",
-      h: 0.5,
-      fontSize: 18,
-      bold: true,
-      color: "333333",
-      fontFace: "Arial",
-    });
-
-    // Preserve line breaks within section
-    const lines = section.split("\n").filter((l) => l.trim());
-    const formattedText = lines.map((line) => ({
-      text: line + "\n",
-      options: { fontSize: 12, color: "555555", fontFace: "Arial" as const },
-    }));
-
-    slide.addText(formattedText, {
-      x: 0.5,
-      y: 1.0,
-      w: "90%",
-      h: 4.5,
-      valign: "top",
-    });
+  const sections = (await readText(file)).split(/\n\s*\n/).map((s) => s.split("\n").map((l) => l.trim()).filter(Boolean)).filter((s) => s.length);
+  if (!sections.length) throw new Error("This text file is empty");
+  const slides = sections.map((lines) => {
+    const titled = lines[0].length <= 70;
+    return { title: titled ? lines[0] : "", blocks: (titled ? lines.slice(1) : lines).map((text) => ({ text })), images: [] };
   });
-
-  const blob = (await pptx.write({ outputType: "blob" })) as Blob;
-
-  return {
-    blob,
-    filename: file.name.replace(/\.[^/.]+$/, ".pptx"),
-    outputType: "pptx",
-    processedAt: Date.now(),
-  };
+  return result(file, await buildDeck(slides), "pptx");
 }

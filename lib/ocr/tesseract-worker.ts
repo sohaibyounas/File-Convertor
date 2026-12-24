@@ -1,146 +1,107 @@
-import { createWorker, type Worker } from "tesseract.js";
-import type { OCRResult, ConversionResult } from "@/types";
+import type { ConversionResult, OCRResult } from "@/types";
+import { canvasToBlob, openPdf, readLines, renderPage } from "@/lib/pdfjs";
 
+type Progress = (progress: number) => void;
 
-let worker: Worker | null = null;
-let currentLanguage: string | null = null;
+const LOAD_TIMEOUT = 45_000;
+const BACKUP_LOAD_TIMEOUT = 120_000;
+const BACKUP_CDN = "https://unpkg.com";
 
-export async function initOCRWorker(language = "eng"): Promise<Worker> {
-  if (worker && currentLanguage === language) return worker;
-
-  if (worker) {
+/** Recognizes text in one or more page images with a single worker. */
+async function recognize(images: Blob[], language: string, onProgress?: Progress): Promise<OCRResult & { pages: string[] }> {
+  const { createWorker } = await import("tesseract.js");
+  let current = 0;
+  const load = (source: { workerPath?: string; corePath?: string; langPath?: string } = {}, timeout = LOAD_TIMEOUT) =>
+    new Promise<Awaited<ReturnType<typeof createWorker>>>((resolve, reject) => {
+      // Tesseract reports a failed download only to errorHandler and never notices
+      // a stalled one, so both need handling here or the page would wait forever.
+      const failed = () => reject(new Error("Could not download the OCR engine or language data. Check your internet connection and try again."));
+      const timer = setTimeout(failed, timeout);
+      createWorker(language, 1, {
+        ...source,
+        logger: (m) => {
+          if (m.status === "recognizing text") onProgress?.((current + m.progress) / images.length);
+        },
+        errorHandler: failed,
+      })
+        .then(resolve, failed)
+        .finally(() => clearTimeout(timer));
+    });
+  // The default CDN is unreachable or very slow on some networks, so try a second one.
+  const worker = await load().catch(() =>
+    load({
+      workerPath: `${BACKUP_CDN}/tesseract.js@7.0.0/dist/worker.min.js`,
+      corePath: `${BACKUP_CDN}/tesseract.js-core@7.0.0`,
+      langPath: `${BACKUP_CDN}/@tesseract.js-data/${language}@1.0.0/4.0.0_best_int`,
+    }, BACKUP_LOAD_TIMEOUT)
+  );
+  try {
+    const texts: string[] = [];
+    let confidence = 0;
+    for (const image of images) {
+      const { data } = await worker.recognize(image);
+      texts.push(data.text.trim());
+      confidence += data.confidence / images.length;
+      current++;
+    }
+    return { text: texts.join("\n\n").trim(), pages: texts, confidence, language };
+  } finally {
     await worker.terminate();
   }
-
-  worker = await createWorker(language, 1, {
-    logger: (m: any) => {
-      if (m.status === "recognizing text") {
-        console.log(`OCR Progress: ${Math.round(m.progress * 100)}%`);
-      }
-    },
-  });
-
-  currentLanguage = language;
-  return worker;
 }
 
-export async function performOCR(
-  file: File,
-  language = "eng",
-  onProgress?: (progress: number) => void
-): Promise<OCRResult> {
-  const worker = await initOCRWorker(language);
-
-  const imageUrl = URL.createObjectURL(file);
-
-  const result = await worker.recognize(imageUrl);
-  const { text, confidence, words } = result.data as any;
-
-  URL.revokeObjectURL(imageUrl);
-
+function textResult(file: File, ocr: OCRResult): ConversionResult {
+  if (!ocr.text) throw new Error("No readable text was found. Try a sharper scan or another OCR language.");
   return {
-    text,
-    confidence,
-    language,
-    words: words.map((word: any) => ({
-      text: word.text,
-      confidence: word.confidence,
-      bbox: word.bbox,
-    })),
-  };
-}
-
-export async function convertImageToTextWithOCR(
-  file: File,
-  language = "eng",
-  onProgress?: (progress: number) => void
-): Promise<ConversionResult> {
-  const ocrResult = await performOCR(file, language, onProgress);
-
-  const blob = new Blob([ocrResult.text], { type: "text/plain" });
-
-  return {
-    blob,
+    blob: new Blob([ocr.text], { type: "text/plain;charset=utf-8" }),
     filename: file.name.replace(/\.[^/.]+$/, ".txt"),
     outputType: "txt",
     processedAt: Date.now(),
-    ocrData: ocrResult,
+    ocrData: ocr,
   };
 }
 
-// Removed static import of docx
+export async function convertImageToTextWithOCR(file: File, language = "eng", onProgress?: Progress): Promise<ConversionResult> {
+  return textResult(file, await recognize([file], language, onProgress));
+}
 
-export async function convertImageToDocxWithOCR(
-  file: File,
-  language = "eng",
-  onProgress?: (progress: number) => void
-): Promise<ConversionResult> {
-  const { Document, Paragraph, TextRun, Packer } = await import("docx");
-  const ocrResult = await performOCR(file, language, onProgress);
-
-  // Create DOCX with OCR text
-  const doc = new Document({
-    sections: [
-      {
-        properties: {},
-        children: [
-          new Paragraph({
-            children: [
-              new TextRun({
-                text: `OCR Extracted Text (Confidence: ${Math.round(ocrResult.confidence)}%)`,
-                bold: true,
-                size: 28,
-              }),
-            ],
-          }),
-          new Paragraph({ children: [new TextRun("")] }),
-          ...ocrResult.text.split("\n").map(
-            (line) =>
-              new Paragraph({
-                children: [new TextRun(line)],
-              })
-          ),
-        ],
-      },
-    ],
-  });
-
-  const blob = await Packer.toBlob(doc);
-
+export async function convertImageToDocxWithOCR(file: File, language = "eng", onProgress?: Progress): Promise<ConversionResult> {
+  const { Document, Paragraph, Packer } = await import("docx");
+  const ocr = await recognize([file], language, onProgress);
+  if (!ocr.text) throw new Error("No readable text was found in this image. Try PDF or PPTX to keep it as a picture.");
   return {
-    blob,
+    blob: await Packer.toBlob(new Document({ sections: [{ children: ocr.text.split("\n").map((line) => new Paragraph(line)) }] })),
     filename: file.name.replace(/\.[^/.]+$/, ".docx"),
     outputType: "docx",
     processedAt: Date.now(),
-    ocrData: ocrResult,
+    ocrData: ocr,
   };
 }
 
-export async function convertPdfToTextWithOCR(
-  file: File,
-  language = "eng",
-  onProgress?: (progress: number) => void
-): Promise<ConversionResult> {
-  // For PDF OCR, we'd need to convert PDF pages to images first
-  // This is a simplified version that treats the PDF as an image
-  const ocrResult = await performOCR(file, language, onProgress);
-
-  const blob = new Blob([ocrResult.text], { type: "text/plain" });
-
-  return {
-    blob,
-    filename: file.name.replace(/\.[^/.]+$/, ".txt"),
-    outputType: "txt",
-    processedAt: Date.now(),
-    ocrData: ocrResult,
-  };
-}
-
-export async function terminateOCRWorker() {
-  if (worker) {
-    await worker.terminate();
-    worker = null;
+/** Extracts a PDF's own text and only falls back to OCR for scanned pages. */
+export async function convertPdfToTextWithOCR(file: File, language = "eng", onProgress?: Progress): Promise<ConversionResult> {
+  const pdf = await openPdf(file);
+  const pages: string[] = [];
+  const scans: { index: number; image: Blob }[] = [];
+  for (let n = 1; n <= pdf.numPages; n++) {
+    const page = await pdf.getPage(n);
+    const text = (await readLines(page)).map((line) => line.text).join("\n");
+    pages.push(text);
+    if (!text) scans.push({ index: n - 1, image: await canvasToBlob(await renderPage(page, 200 / 72)) });
   }
+
+  let ocr: OCRResult | undefined;
+  if (scans.length) {
+    const result = await recognize(scans.map((scan) => scan.image), language, onProgress);
+    scans.forEach((scan, i) => (pages[scan.index] = result.pages[i]));
+    ocr = result;
+  }
+  const text = pages.length > 1
+    ? pages.map((page, i) => `--- Page ${i + 1} ---\n\n${page}`).join("\n\n")
+    : pages[0];
+  if (!pages.some((page) => page.trim())) throw new Error("No readable text was found. Try a sharper scan or another OCR language.");
+  const result = textResult(file, { text, confidence: ocr?.confidence ?? 100, language });
+  return { ...result, ocrData: ocr && { ...ocr, text } };
 }
 
 export const SUPPORTED_OCR_LANGUAGES = [

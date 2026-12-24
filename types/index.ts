@@ -1,4 +1,4 @@
-export type FileType = "pdf" | "docx" | "pptx" | "jpg" | "jpeg" | "png" | "txt";
+export type FileType = "pdf" | "docx" | "pptx" | "jpg" | "jpeg" | "png" | "txt" | "zip";
 
 export type ConversionType =
   | "pdf-to-docx"
@@ -53,16 +53,10 @@ export interface OCRResult {
   text: string;
   confidence: number;
   language: string;
-  words: Array<{
-    text: string;
-    confidence: number;
-    bbox: { x0: number; y0: number; x1: number; y1: number };
-  }>;
 }
 
 export interface ConversionOptions {
   targetFormat: FileType;
-  enableOCR?: boolean;
   ocrLanguage?: string;
   quality?: number;
   compress?: boolean;

@@ -4,42 +4,31 @@ import { FileText, Image, FileType } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { motion } from "framer-motion";
+import { SUPPORTED_OCR_LANGUAGES } from "@/lib/ocr/tesseract-worker";
 
 interface ConversionSelectorProps {
   targetFormat: string;
   setTargetFormat: (format: string) => void;
-  enableOCR: boolean;
-  setEnableOCR: (enable: boolean) => void;
   ocrLanguage: string;
   setOcrLanguage: (lang: string) => void;
+  /** Whether text recognition will be used for the chosen files. */
+  showOcr: boolean;
 }
 
 const formats = [
   { value: "pdf", label: "PDF", icon: FileText, color: "text-red-500" },
   { value: "docx", label: "DOCX", icon: FileText, color: "text-blue-500" },
   { value: "pptx", label: "PPTX", icon: FileType, color: "text-orange-500" },
-  { value: "txt", label: "TXT (OCR)", icon: FileText, color: "text-green-500" },
-];
-
-const languages = [
-  { code: "eng", name: "English" },
-  { code: "fra", name: "French" },
-  { code: "deu", name: "German" },
-  { code: "spa", name: "Spanish" },
-  { code: "ita", name: "Italian" },
-  { code: "por", name: "Portuguese" },
+  { value: "txt", label: "TXT", icon: FileText, color: "text-green-500" },
 ];
 
 export function ConversionSelector({
   targetFormat,
   setTargetFormat,
-  enableOCR,
-  setEnableOCR,
   ocrLanguage,
   setOcrLanguage,
+  showOcr,
 }: ConversionSelectorProps) {
-  const isOCRFormat = targetFormat === "txt";
-
   return (
     <div className="space-y-6">
       {/* Format Selection */}
@@ -53,12 +42,7 @@ export function ConversionSelector({
             return (
               <motion.button
                 key={format.value}
-                onClick={() => {
-                  setTargetFormat(format.value);
-                  if (format.value === "txt") {
-                    setEnableOCR(true);
-                  }
-                }}
+                onClick={() => setTargetFormat(format.value)}
                 className={`relative p-4 rounded-lg border-2 transition-all duration-200 ${
                   isSelected
                     ? "border-transparent bg-primary/10 shadow-lg"
@@ -91,14 +75,14 @@ export function ConversionSelector({
       <motion.div
         initial={{ opacity: 0, height: 0 }}
         animate={{
-          opacity: isOCRFormat ? 1 : 0,
-          height: isOCRFormat ? "auto" : 0,
+          opacity: showOcr ? 1 : 0,
+          height: showOcr ? "auto" : 0,
         }}
         className="space-y-3 overflow-hidden"
       >
         <Label className="text-base font-semibold">OCR Language:</Label>
         <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
-          {languages.map((lang) => (
+          {SUPPORTED_OCR_LANGUAGES.map((lang) => (
             <button
               key={lang.code}
               onClick={() => setOcrLanguage(lang.code)}

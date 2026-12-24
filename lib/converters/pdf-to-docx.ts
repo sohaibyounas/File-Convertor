@@ -1,349 +1,156 @@
 import type { ConversionResult } from "@/types";
+import { canvasToBlob, openPdf, readLines, readPictures, renderPage, type PdfLine } from "@/lib/pdfjs";
 
-// Helper to initialize PDF Worker
-async function initPdfWorker() {
-  const pdfjs = await import("pdfjs-dist");
-  if (!pdfjs.GlobalWorkerOptions.workerSrc) {
-    pdfjs.GlobalWorkerOptions.workerSrc = `//unpkg.com/pdfjs-dist@${pdfjs.version}/build/pdf.worker.min.mjs`;
-  }
-  return pdfjs;
+const TWIPS = 20; // per point
+const BULLET = /^[•\u25E6\u2023\u25AA\u25CF\u00B7\u2043]\s*|^[-*]\s+/;
+const NUMBERED = /^(\d{1,3}|[a-zA-Z])[.)]\s+/;
+
+/** Whether `line` carries on the paragraph that `prev` belongs to. */
+function continues(prev: PdfLine, line: PdfLine, rightEdge: number): boolean {
+  return (
+    Math.abs(prev.size - line.size) < 0.6 &&
+    prev.runs[0].bold === line.runs[0].bold &&
+    line.y - prev.y < prev.size * 1.7 &&
+    // A line that stops short of the margin ends its paragraph.
+    (prev.rtl ? true : prev.right > rightEdge - prev.size * 6) &&
+    (prev.rtl === line.rtl) &&
+    !hasColumns(prev) && !hasColumns(line) &&
+    !BULLET.test(line.text) && !NUMBERED.test(line.text)
+  );
 }
 
-interface ParsedPdfLine {
-  y: number;
-  minX: number;
-  maxX: number;
-  avgFontSize: number;
-  isHeading: boolean;
-  headingLevel?: number;
-  isBullet: boolean;
-  bulletText?: string;
-  isCentered: boolean;
-  runs: Array<{
-    text: string;
-    fontSize: number;
-    bold: boolean;
-    italic: boolean;
-    color?: string;
-  }>;
-}
+const gapBefore = (line: PdfLine, i: number) =>
+  line.rtl ? 0 : line.runs[i].x - (line.runs[i - 1].x + line.runs[i - 1].width);
+/** Wide gaps mean table-like columns. */
+const hasColumns = (line: PdfLine) => line.runs.some((run, i) => i > 0 && gapBefore(line, i) > run.size * 1.8);
 
 /**
- * Converts a PDF file into a formatted Word DOCX document.
- * Retains headings, font sizes, bold, italic, bullet lists, alignments, and embedded images!
+ * Converts a PDF to an editable Word document. Each page keeps its own size;
+ * text keeps its styling and order, and pictures stay where they were.
  */
 export async function convertPdfToDocx(file: File): Promise<ConversionResult> {
-  const {
-    Document,
-    Paragraph,
-    TextRun,
-    ImageRun,
-    HeadingLevel,
-    AlignmentType,
-    PageBreak,
-    Packer,
-  } = await import("docx");
-  const { getDocument } = await initPdfWorker();
+  const { Document, Paragraph, TextRun, ImageRun, HeadingLevel, AlignmentType, PageOrientation, Packer } = await import("docx");
+  const pdf = await openPdf(file);
+  const pages: { width: number; height: number; lines: PdfLine[]; pictures: Awaited<ReturnType<typeof readPictures>> }[] = [];
 
-  const arrayBuffer = await file.arrayBuffer();
-  const loadingTask = getDocument({ data: arrayBuffer });
-  const pdf = await loadingTask.promise;
+  for (let n = 1; n <= pdf.numPages; n++) {
+    const page = await pdf.getPage(n);
+    const { width, height } = page.getViewport({ scale: 1 });
+    const lines = await readLines(page);
+    let pictures = await readPictures(page);
+    if (!lines.length && !pictures.length) {
+      // Nothing extractable (vector drawing): keep the page as a picture.
+      const blob = await canvasToBlob(await renderPage(page, 2));
+      pictures = [{ data: new Uint8Array(await blob.arrayBuffer()), x: 0, y: 0, width, height }];
+    }
+    pages.push({ width, height, lines, pictures });
+  }
 
-  const docChildren: any[] = [];
+  // The most common size is body text; headings are judged against it.
+  const usage = new Map<number, number>();
+  for (const line of pages.flatMap((p) => p.lines)) {
+    const size = Math.round(line.size);
+    usage.set(size, (usage.get(size) ?? 0) + line.text.length);
+  }
+  const bodySize = [...usage].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 11;
 
-  for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
-    const page = await pdf.getPage(pageNum);
-    const viewport = page.getViewport({ scale: 1 });
-    const pageWidth = viewport.width;
+  const sections = pages.map(({ width, height, lines, pictures }) => {
+    const leftEdge = Math.min(...lines.map((l) => l.x), 72);
+    const rightEdge = Math.max(...lines.map((l) => l.right), 0);
+    const margin = Math.max(24, Math.min(leftEdge, 72));
+    const usable = width - margin * 2;
+    const blocks: { y: number; node: InstanceType<typeof Paragraph> }[] = [];
 
-    // 1. Extract and structure text content
-    const textContent = await page.getTextContent();
-    const lineTolerance = 5;
-    const linesMap = new Map<number, any[]>();
-
-    for (const item of textContent.items as any[]) {
-      if (!item.str || item.str.trim() === "") continue;
-      const y = item.transform[5];
-      const matchedY = Array.from(linesMap.keys()).find(
-        (key) => Math.abs(key - y) < lineTolerance
-      );
-
-      if (matchedY === undefined) {
-        linesMap.set(y, [item]);
-      } else {
-        linesMap.get(matchedY)!.push(item);
-      }
+    const groups: PdfLine[][] = [];
+    for (const line of lines) {
+      const group = groups[groups.length - 1];
+      if (group && continues(group[group.length - 1], line, rightEdge)) group.push(line);
+      else groups.push([line]);
     }
 
-    // Sort lines top-to-bottom
-    const sortedY = Array.from(linesMap.keys()).sort((a, b) => b - a);
-    const parsedLines: ParsedPdfLine[] = [];
+    groups.forEach((group, index) => {
+      const line = group[0];
+      const bullet = BULLET.test(line.text);
+      const ratio = line.size / bodySize;
+      const isHeading = !bullet && group.length < 3 && line.text.length < 120 && ratio >= 1.15;
+      const centered = !bullet && !hasColumns(line) && group.every((l) => Math.abs((l.x + l.right) / 2 - width / 2) < 12) && line.x > margin + 24;
+      const tabStops: { type: "left"; position: number }[] = [];
 
-    for (const y of sortedY) {
-      const lineItems = linesMap
-        .get(y)!
-        .sort((a: any, b: any) => a.transform[4] - b.transform[4]);
+      const children = group.flatMap((l, li) =>
+        l.runs.map((run, i) => {
+          let text = run.text;
+          if (bullet && li === 0 && i === 0) text = text.replace(BULLET, "");
+          if (i > 0 && gapBefore(l, i) > run.size * 1.8) {
+            tabStops.push({ type: "left", position: Math.round((run.x - margin) * TWIPS) });
+            text = "\t" + text;
+          }
+          if (li < group.length - 1 && i === l.runs.length - 1 && !/\s$/.test(text)) text += " ";
+          return new TextRun({
+            text,
+            size: Math.max(2, Math.round(run.size * 2)),
+            bold: run.bold,
+            italics: run.italic,
+            rightToLeft: run.rtl || undefined,
+            color: isHeading ? "000000" : undefined,
+          });
+        })
+      );
 
-      const runs: ParsedPdfLine["runs"] = [];
-      let minX = Infinity;
-      let maxX = -Infinity;
-      let totalFontSize = 0;
-      let fullLineText = "";
+      const previous = groups[index - 1]?.at(-1);
+      const gap = previous ? line.y - previous.y - line.size * 1.2 : 0;
+      const indent = line.rtl || centered ? 0 : Math.max(0, line.x - margin);
+      blocks.push({
+        y: line.y,
+        node: new Paragraph({
+          children,
+          bullet: bullet ? { level: 0 } : undefined,
+          heading: isHeading ? (ratio >= 1.7 ? HeadingLevel.HEADING_1 : ratio >= 1.35 ? HeadingLevel.HEADING_2 : HeadingLevel.HEADING_3) : undefined,
+          alignment: centered ? AlignmentType.CENTER : AlignmentType.START,
+          bidirectional: line.rtl || undefined,
+          indent: !bullet && indent > 6 ? { left: Math.round(indent * TWIPS) } : undefined,
+          tabStops: tabStops.length ? tabStops : undefined,
+          spacing: { before: Math.round(Math.min(Math.max(gap, 0), 48) * TWIPS), after: 0 },
+        }),
+      });
+    });
 
-      for (const item of lineItems) {
-        const x = item.transform[4];
-        const rawFontSize = Math.hypot(item.transform[0], item.transform[1]) || 12;
-        const fontSize = Math.round(rawFontSize);
-        const itemWidth = item.width || item.str.length * (fontSize * 0.5);
-
-        if (x < minX) minX = x;
-        if (x + itemWidth > maxX) maxX = x + itemWidth;
-        totalFontSize += fontSize;
-        fullLineText += (fullLineText ? " " : "") + item.str;
-
-        const fontName = (item.fontName || "").toLowerCase();
-        const bold = /bold|black|heavy|700|semibold/i.test(fontName);
-        const italic = /italic|oblique/i.test(fontName);
-
-        runs.push({
-          text: item.str,
-          fontSize,
-          bold,
-          italic,
-        });
-      }
-
-      const avgFontSize = Math.round(totalFontSize / (lineItems.length || 1));
-      const trimmedText = fullLineText.trim();
-
-      // Detect bullet points
-      const bulletRegex = /^([•\-\*\u2022\u25E6\u2023\u25AA\u25CF]|(\d+[\.\)]))\s+(.*)$/;
-      const bulletMatch = trimmedText.match(bulletRegex);
-      const isBullet = !!bulletMatch;
-      const bulletText = bulletMatch ? bulletMatch[3] : undefined;
-
-      // Detect headings
-      const isHeading = avgFontSize >= 15 && trimmedText.length < 120;
-      let headingLevel: number | undefined;
-      if (avgFontSize >= 20) headingLevel = 1;
-      else if (avgFontSize >= 16) headingLevel = 2;
-      else if (avgFontSize >= 14 && isHeading) headingLevel = 3;
-
-      // Detect center alignment
-      const lineWidth = maxX - minX;
-      const lineCenter = minX + lineWidth / 2;
-      const pageCenter = pageWidth / 2;
-      const isCentered =
-        Math.abs(lineCenter - pageCenter) < 40 &&
-        lineWidth < pageWidth * 0.75 &&
-        !isBullet;
-
-      parsedLines.push({
-        y,
-        minX,
-        maxX,
-        avgFontSize,
-        isHeading,
-        headingLevel,
-        isBullet,
-        bulletText,
-        isCentered,
-        runs,
+    for (const picture of pictures) {
+      const scale = Math.min(1, usable / picture.width, (height - margin * 2 - 10) / picture.height);
+      blocks.push({
+        y: picture.y + 1,
+        node: new Paragraph({
+          indent: picture.x > margin + 6 && scale === 1 ? { left: Math.round((picture.x - margin) * TWIPS) } : undefined,
+          spacing: { before: 120, after: 120 },
+          children: [
+            new ImageRun({
+              type: "png",
+              data: picture.data,
+              transformation: { width: (picture.width * scale * 96) / 72, height: (picture.height * scale * 96) / 72 },
+            }),
+          ],
+        }),
       });
     }
 
-    // 2. Extract images from page operator list
-    const pageImages: Uint8Array[] = [];
-    try {
-      const ops = await page.getOperatorList();
-      const pdfjs = await import("pdfjs-dist");
-      const imageOpCodes = [
-        pdfjs.OPS.paintImageXObject,
-        pdfjs.OPS.paintInlineImageXObject,
-      ];
-
-      for (let i = 0; i < ops.fnArray.length; i++) {
-        const fn = ops.fnArray[i];
-        if (imageOpCodes.includes(fn)) {
-          const imgName = ops.argsArray[i][0];
-          try {
-            const imgObj = await page.objs.get(imgName);
-            if (imgObj && imgObj.data && imgObj.width && imgObj.height) {
-              const canvas = document.createElement("canvas");
-              canvas.width = imgObj.width;
-              canvas.height = imgObj.height;
-              const ctx = canvas.getContext("2d");
-              if (ctx) {
-                const imgData = ctx.createImageData(imgObj.width, imgObj.height);
-                // Copy image RGBA / RGB data
-                if (imgObj.data.length === imgObj.width * imgObj.height * 4) {
-                  imgData.data.set(imgObj.data);
-                } else if (imgObj.data.length === imgObj.width * imgObj.height * 3) {
-                  let srcIdx = 0;
-                  let destIdx = 0;
-                  while (srcIdx < imgObj.data.length) {
-                    imgData.data[destIdx] = imgObj.data[srcIdx];
-                    imgData.data[destIdx + 1] = imgObj.data[srcIdx + 1];
-                    imgData.data[destIdx + 2] = imgObj.data[srcIdx + 2];
-                    imgData.data[destIdx + 3] = 255;
-                    srcIdx += 3;
-                    destIdx += 4;
-                  }
-                }
-                ctx.putImageData(imgData, 0, 0);
-                const blob = await new Promise<Blob | null>((resolve) =>
-                  canvas.toBlob(resolve, "image/png")
-                );
-                if (blob) {
-                  const buffer = await blob.arrayBuffer();
-                  pageImages.push(new Uint8Array(buffer));
-                }
-              }
-            }
-          } catch (imgErr) {
-            // Ignore individual image extraction failures
-          }
-        }
-      }
-    } catch (opsErr) {
-      console.warn("Could not extract image operators for page:", pageNum, opsErr);
-    }
-
-    // If PDF page has NO text (scanned PDF page), render page as image so content is preserved
-    if (parsedLines.length === 0) {
-      try {
-        const canvas = document.createElement("canvas");
-        const scale = 1.5;
-        const pageViewport = page.getViewport({ scale });
-        canvas.width = pageViewport.width;
-        canvas.height = pageViewport.height;
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          await page.render({ canvasContext: ctx as any, viewport: pageViewport, canvas: canvas as any } as any).promise;
-          const blob = await new Promise<Blob | null>((resolve) =>
-            canvas.toBlob(resolve, "image/jpeg", 0.9)
-          );
-          if (blob) {
-            const buffer = await blob.arrayBuffer();
-            pageImages.push(new Uint8Array(buffer));
-          }
-        }
-      } catch (renderErr) {
-        console.warn("Failed rendering scanned PDF page:", renderErr);
-      }
-    }
-
-    // 3. Build DOCX paragraphs for this page
-    for (const line of parsedLines) {
-      const textRunChildren: any[] = [];
-
-      if (line.isBullet && line.bulletText) {
-        // Bullet item: format title if bold, plus body text
-        const firstRun = line.runs[0];
-        textRunChildren.push(
-          new TextRun({
-            text: line.bulletText,
-            size: line.avgFontSize * 2,
-            bold: firstRun?.bold ?? false,
-            italics: firstRun?.italic ?? false,
-          })
-        );
-
-        docChildren.push(
-          new Paragraph({
-            bullet: { level: 0 },
-            children: textRunChildren,
-            spacing: { before: 60, after: 80, line: 280 },
-          })
-        );
-      } else {
-        for (const run of line.runs) {
-          textRunChildren.push(
-            new TextRun({
-              text: run.text + " ",
-              size: run.fontSize * 2,
-              bold: run.bold,
-              italics: run.italic,
-            })
-          );
-        }
-
-        let heading: any = undefined;
-        if (line.headingLevel === 1) heading = HeadingLevel.HEADING_1;
-        else if (line.headingLevel === 2) heading = HeadingLevel.HEADING_2;
-        else if (line.headingLevel === 3) heading = HeadingLevel.HEADING_3;
-
-        const alignment = line.isCentered
-          ? AlignmentType.CENTER
-          : AlignmentType.START;
-
-        docChildren.push(
-          new Paragraph({
-            children: textRunChildren,
-            heading,
-            alignment,
-            spacing: {
-              before: line.isHeading ? 180 : 40,
-              after: line.isHeading ? 100 : 80,
-              line: 280,
-            },
-          })
-        );
-      }
-    }
-
-    // 4. Append extracted page images
-    for (const imgBytes of pageImages) {
-      docChildren.push(
-        new Paragraph({
-          children: [
-            new ImageRun({
-              data: imgBytes,
-              transformation: {
-                width: 500,
-                height: 320,
-              },
-              type: "png",
-            }),
-          ],
-          alignment: AlignmentType.CENTER,
-          spacing: { before: 180, after: 180 },
-        })
-      );
-    }
-
-    // 5. Add page break between pages
-    if (pageNum < pdf.numPages) {
-      docChildren.push(
-        new Paragraph({
-          children: [new PageBreak()],
-        })
-      );
-    }
-  }
-
-  const doc = new Document({
-    sections: [
-      {
-        properties: {
-          page: {
-            margin: {
-              top: 1440, // 1 inch in dxa
-              right: 1440,
-              bottom: 1440,
-              left: 1440,
-            },
+    const landscape = width > height;
+    return {
+      properties: {
+        page: {
+          // docx swaps the two sides itself for landscape pages.
+          size: {
+            width: Math.round(Math.min(width, height) * TWIPS),
+            height: Math.round(Math.max(width, height) * TWIPS),
+            orientation: landscape ? PageOrientation.LANDSCAPE : PageOrientation.PORTRAIT,
           },
+          margin: { top: margin * TWIPS, bottom: 24 * TWIPS, left: margin * TWIPS, right: margin * TWIPS },
         },
-        children: docChildren,
       },
-    ],
+      children: blocks.sort((a, b) => a.y - b.y).map((block) => block.node),
+    };
   });
 
-  const blob = await Packer.toBlob(doc);
-
   return {
-    blob,
+    blob: await Packer.toBlob(new Document({ sections })),
     filename: file.name.replace(/\.[^/.]+$/, ".docx"),
     outputType: "docx",
     processedAt: Date.now(),

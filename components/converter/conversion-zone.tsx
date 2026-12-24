@@ -5,6 +5,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { ArrowRight, Sparkles, Download, Trash2 } from "lucide-react";
 import { DragZone } from "./drag-zone";
 import { FileCard } from "./file-card";
+import { getFileExtension } from "@/lib/utils";
 import { ConversionSelector } from "./conversion-selector";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -16,7 +17,6 @@ import { useConversion } from "@/hooks/use-conversion";
 export function ConversionZone() {
   const { files, clearAll, isProcessing } = useStore();
   const [targetFormat, setTargetFormat] = useState<string>("pdf");
-  const [enableOCR, setEnableOCR] = useState(false);
   const [ocrLanguage, setOcrLanguage] = useState("eng");
   const { convertFiles } = useConversion();
 
@@ -32,7 +32,6 @@ export function ConversionZone() {
 
     await convertFiles({
       targetFormat: targetFormat as any,
-      enableOCR,
       ocrLanguage,
     });
   };
@@ -105,10 +104,12 @@ export function ConversionZone() {
             <ConversionSelector
               targetFormat={targetFormat}
               setTargetFormat={setTargetFormat}
-              enableOCR={enableOCR}
-              setEnableOCR={setEnableOCR}
               ocrLanguage={ocrLanguage}
               setOcrLanguage={setOcrLanguage}
+              showOcr={
+                files.some((f) => ["jpg", "jpeg", "png"].includes(getFileExtension(f.name))) ? ["txt", "docx"].includes(targetFormat)
+                  : targetFormat === "txt" && files.some((f) => getFileExtension(f.name) === "pdf")
+              }
             />
 
             <div className="mt-6 flex flex-wrap gap-4 justify-center">

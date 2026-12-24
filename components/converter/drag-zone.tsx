@@ -16,11 +16,10 @@ const ACCEPTED_FORMATS = {
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [
     ".docx",
   ],
-  "application/msword": [".doc"],
   "application/vnd.openxmlformats-officedocument.presentationml.presentation": [
     ".pptx",
   ],
-  "application/vnd.ms-powerpoint": [".ppt"],
+  "text/plain": [".txt"],
   "image/jpeg": [".jpg", ".jpeg"],
   "image/png": [".png"],
 };

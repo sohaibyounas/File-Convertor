@@ -35,10 +35,11 @@ import {
   watermarkPdf,
   addPageNumbersPdf,
   compressPdf,
+  protectPdf,
   convertPdfToImages,
   convertImagesToPdf,
 } from "@/lib/converters";
-import { convertPdfToTextWithOCR, convertImageToTextWithOCR } from "@/lib/ocr/tesseract-worker";
+import { convertPdfToTextWithOCR, convertImageToTextWithOCR, SUPPORTED_OCR_LANGUAGES } from "@/lib/ocr/tesseract-worker";
 
 interface ToolWorkspaceProps {
   toolId: ILovePdfToolId;
@@ -69,17 +70,23 @@ export function ToolWorkspace({ toolId, onBack }: ToolWorkspaceProps) {
 
   const isMultiFile = toolId === "merge-pdf" || toolId === "jpg-to-pdf";
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files.length > 0) {
-      const selected = Array.from(e.target.files);
-      if (isMultiFile) {
-        setFiles((prev) => [...prev, ...selected]);
-      } else {
-        setFiles([selected[0]]);
-      }
-      setResult(null);
-      setError(null);
+  const addFiles = (list: FileList | null) => {
+    const allowed = tool.acceptedTypes.split(",");
+    const selected = Array.from(list ?? []).filter((file) =>
+      allowed.some((ext) => file.name.toLowerCase().endsWith(ext.trim()))
+    );
+    if (selected.length === 0) {
+      if (list?.length) setError(`Please choose a ${tool.acceptedTypes} file`);
+      return;
     }
+    setFiles((prev) => (isMultiFile ? [...prev, ...selected] : [selected[0]]));
+    setResult(null);
+    setError(null);
+  };
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    addFiles(e.target.files);
+    e.target.value = ""; // lets the same file be chosen again
   };
 
   const removeFile = (index: number) => {
@@ -179,7 +186,7 @@ export function ToolWorkspace({ toolId, onBack }: ToolWorkspaceProps) {
           break;
 
         case "ocr-pdf":
-          if (primaryFile.type.includes("image")) {
+          if (!/\.pdf$/i.test(primaryFile.name)) {
             output = await convertImageToTextWithOCR(primaryFile, ocrLanguage, (p) =>
               setProgress(40 + p * 50)
             );
@@ -191,14 +198,7 @@ export function ToolWorkspace({ toolId, onBack }: ToolWorkspaceProps) {
           break;
 
         case "protect-pdf":
-          output = await watermarkPdf(
-            primaryFile,
-            `SECURED: ${primaryFile.name}`,
-            { opacity: 0.15, rotation: 0, fontSize: 24 }
-          );
-          if (output) {
-            output.filename = primaryFile.name.replace(/\.pdf$/i, "_protected.pdf");
-          }
+          output = await protectPdf(primaryFile, pdfPassword);
           break;
 
         default:
@@ -290,6 +290,11 @@ export function ToolWorkspace({ toolId, onBack }: ToolWorkspaceProps) {
         {/* File Drop Area */}
         <div
           onClick={() => fileInputRef.current?.click()}
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => {
+            e.preventDefault();
+            addFiles(e.dataTransfer.files);
+          }}
           className="relative border-2 border-dashed border-border/80 hover:border-primary/60 rounded-2xl p-8 text-center cursor-pointer transition-colors bg-muted/20 hover:bg-muted/40"
         >
           <input
@@ -552,14 +557,7 @@ export function ToolWorkspace({ toolId, onBack }: ToolWorkspaceProps) {
               <div className="space-y-2">
                 <Label>Document Language:</Label>
                 <div className="flex flex-wrap gap-2">
-                  {[
-                    { code: "eng", label: "English" },
-                    { code: "fra", label: "French" },
-                    { code: "deu", label: "German" },
-                    { code: "spa", label: "Spanish" },
-                    { code: "ita", label: "Italian" },
-                    { code: "por", label: "Portuguese" },
-                  ].map((l) => (
+                  {SUPPORTED_OCR_LANGUAGES.map((l) => (
                     <Button
                       key={l.code}
                       type="button"
@@ -567,7 +565,7 @@ export function ToolWorkspace({ toolId, onBack }: ToolWorkspaceProps) {
                       size="sm"
                       onClick={() => setOcrLanguage(l.code)}
                     >
-                      {l.label}
+                      {l.name}
                     </Button>
                   ))}
                 </div>

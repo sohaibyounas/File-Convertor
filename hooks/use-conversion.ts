@@ -1,20 +1,7 @@
 import { useStore } from "@/lib/store";
 import { toast } from "@/components/ui/toast";
-import type { ConversionOptions, ConversionResult } from "@/types";
-import {
-  convertDocxToPdf,
-  convertPdfToDocx,
-  convertPptxToDocx,
-  convertDocxToPptx,
-  convertImageToPdf,
-  convertPdfToTxt,
-  convertPdfToPptx,
-  convertDocxToTxt,
-  convertPptxToTxt,
-  convertTxtToPdf,
-  convertTxtToDocx,
-  convertTxtToPptx,
-} from "@/lib/converters";
+import type { ConversionOptions, ConversionResult, UploadedFile } from "@/types";
+import * as convert from "@/lib/converters";
 import {
   convertImageToTextWithOCR,
   convertImageToDocxWithOCR,
@@ -22,91 +9,35 @@ import {
 } from "@/lib/ocr/tesseract-worker";
 import { getFileExtension } from "@/lib/utils";
 
+type Converter = (file: File, language: string, onProgress: (p: number) => void) => Promise<ConversionResult>;
+
+const fromImage: Record<string, Converter> = {
+  pdf: convert.convertImageToPdf,
+  pptx: convert.convertImageToPptx,
+  docx: convertImageToDocxWithOCR,
+  txt: convertImageToTextWithOCR,
+};
+
+const CONVERTERS: Record<string, Record<string, Converter>> = {
+  jpg: fromImage,
+  jpeg: fromImage,
+  png: fromImage,
+  pdf: { docx: convert.convertPdfToDocx, pptx: convert.convertPdfToPptx, txt: convertPdfToTextWithOCR },
+  docx: { pdf: convert.convertDocxToPdf, pptx: convert.convertDocxToPptx, txt: convert.convertDocxToTxt },
+  pptx: { pdf: convert.convertPptxToPdf, docx: convert.convertPptxToDocx, txt: convert.convertPptxToTxt },
+  txt: { pdf: convert.convertTxtToPdf, docx: convert.convertTxtToDocx, pptx: convert.convertTxtToPptx },
+};
+
 export function useConversion() {
   const { files, updateFileStatus, setConversionResult, setError, setProcessing } = useStore();
 
-  const convertFile = async (
-    fileData: any,
-    options: ConversionOptions
-  ): Promise<ConversionResult | null> => {
-    const file = fileData.file;
-    const sourceType = getFileExtension(file.name);
-    const { targetFormat, enableOCR, ocrLanguage = "eng" } = options;
-
-    try {
-      // Image conversions
-      if (["jpg", "jpeg", "png"].includes(sourceType)) {
-        if (targetFormat === "txt" || enableOCR) {
-          return await convertImageToTextWithOCR(file, ocrLanguage, (progress) => {
-            updateFileStatus(fileData.id, "processing", progress * 100);
-          });
-        } else if (targetFormat === "docx") {
-          return await convertImageToDocxWithOCR(file, ocrLanguage, (progress) => {
-            updateFileStatus(fileData.id, "processing", progress * 100);
-          });
-        } else if (targetFormat === "pdf") {
-          return await convertImageToPdf(file);
-        }
-      }
-
-      // PDF conversions
-      if (sourceType === "pdf") {
-        if (targetFormat === "docx") {
-          return await convertPdfToDocx(file);
-        } else if (targetFormat === "txt") {
-          // Use OCR if enabled explicitly OR if a non-English language is selected (implying the user expects language-specific processing)
-          // The user mentioned selecting "French" defaults to English, implying they expect their choice to matter.
-          // Since raw extraction (convertPdfToTxt) doesn't use language, we switch to OCR if language is not 'eng' or OCR is enabled.
-          if (enableOCR || ocrLanguage !== "eng") {
-             // Note: convertPdfToTextWithOCR in tesseract-worker.ts treats PDF as simple input. 
-             // Tesseract.js support for PDF blobs without conversion to image first is limited. 
-             // Ideally we convert pages to images. For now we use the existing function but ensure it's called.
-             // If this fails for multi-page PDFs, we might need a more robust pipeline.
-             return await convertPdfToTextWithOCR(file, ocrLanguage, (progress) => {
-               updateFileStatus(fileData.id, "processing", progress * 100);
-             });
-          }
-          return await convertPdfToTxt(file);
-        } else if (targetFormat === "pptx") {
-          return await convertPdfToPptx(file);
-        }
-      }
-
-      // DOCX conversions
-      if (sourceType === "docx") {
-        if (targetFormat === "pdf") {
-          return await convertDocxToPdf(file);
-        } else if (targetFormat === "pptx") {
-          return await convertDocxToPptx(file);
-        } else if (targetFormat === "txt") {
-          return await convertDocxToTxt(file);
-        }
-      }
-
-      // PPTX conversions
-      if (sourceType === "pptx") {
-        if (targetFormat === "docx") {
-          return await convertPptxToDocx(file);
-        } else if (targetFormat === "txt") {
-          return await convertPptxToTxt(file);
-        }
-      }
-
-      // TXT conversions
-      if (sourceType === "txt") {
-        if (targetFormat === "pdf") {
-          return await convertTxtToPdf(file);
-        } else if (targetFormat === "docx") {
-          return await convertTxtToDocx(file);
-        } else if (targetFormat === "pptx") {
-          return await convertTxtToPptx(file);
-        }
-      }
-
-      throw new Error(`Conversion from ${sourceType} to ${targetFormat} not supported`);
-    } catch (error: any) {
-      throw error;
-    }
+  const convertFile = async (fileData: UploadedFile, options: ConversionOptions): Promise<ConversionResult> => {
+    const source = getFileExtension(fileData.file.name);
+    const run = CONVERTERS[source]?.[options.targetFormat];
+    if (!run) throw new Error(`Cannot convert ${source.toUpperCase()} to ${options.targetFormat.toUpperCase()}`);
+    return run(fileData.file, options.ocrLanguage ?? "eng", (progress) =>
+      updateFileStatus(fileData.id, "processing", Math.round(progress * 100))
+    );
   };
 
   const convertFiles = async (options: ConversionOptions) => {
@@ -117,9 +48,8 @@ export function useConversion() {
 
     for (const file of filesToConvert) {
       try {
-        // Skip if target format matches source format (naive check)
-        const sourceType = getFileExtension(file.name);
-        if (sourceType === options.targetFormat) {
+        if (getFileExtension(file.name) === options.targetFormat) {
+          setError(file.id, `This file is already ${options.targetFormat.toUpperCase()} - choose another format`);
           continue;
         }
 
@@ -127,14 +57,12 @@ export function useConversion() {
 
         const result = await convertFile(file, options);
 
-        if (result) {
-          setConversionResult(file.id, result);
-          toast({
-            variant: "success",
-            title: "Conversion complete",
-            description: `${file.name} converted successfully`,
-          });
-        }
+        setConversionResult(file.id, result);
+        toast({
+          variant: "success",
+          title: "Conversion complete",
+          description: `${file.name} converted successfully`,
+        });
       } catch (error: any) {
         console.error("Conversion error:", error);
         setError(file.id, error.message || "Conversion failed");
